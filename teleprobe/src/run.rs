@@ -11,8 +11,8 @@ use log::{info, warn};
 use crate::rtt::RttReader;
 use object::ObjectSymbol;
 use object::read::{File as ElfFile, Object as _, ObjectSection as _};
-use probe_rs::config::MemoryRegion;
-use probe_rs::flashing::{DownloadOptions, ElfLoader, ElfOptions};
+use probe_rs::config::{MemoryRegion, Registry};
+use probe_rs::flashing::{DownloadOptions, ElfLoader, ElfOptions, ImageContext};
 use probe_rs::{Core, MemoryInterface, RegisterId, Session};
 use probe_rs_debug::{DebugInfo, DebugRegisters};
 
@@ -175,8 +175,9 @@ impl Runner {
             dopts.verify = true;
 
             let mut loader = sess.target().flash_loader();
+            let registry = Registry::from_builtin_families();
             loader.load_image(
-                sess,
+                &mut ImageContext::new(sess, &registry),
                 &mut Cursor::new(&elf_bytes),
                 ElfLoader(ElfOptions::default()),
                 None,

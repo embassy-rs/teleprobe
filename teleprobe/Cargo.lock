@@ -218,18 +218,18 @@ dependencies = [
 
 [[package]]
 name = "bitfield"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b56e92e42c7e82416925c583156d76ae1d3d83fa5133c379173319dbe1ad51e"
+checksum = "c5595862ba351abb946386ea2dd4ab4d1787f0b8fc4f5a9a9be3ce016d486841"
 dependencies = [
  "bitfield-macros",
 ]
 
 [[package]]
 name = "bitfield-macros"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11499bf38d9079be6f0f993f9d033ab3cc4dbd66bd5a51a63b6310ea689f534b"
+checksum = "5ae4c881f64d1eaa303ef9d7ff1985eca1e03e6ff8d15c3ab949744cc4ad7e38"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1769,9 +1769,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.3"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.1",
  "cfg-if",
@@ -2208,7 +2208,7 @@ dependencies = [
 [[package]]
 name = "probe-rs"
 version = "0.32.0"
-source = "git+https://github.com/probe-rs/probe-rs?rev=d1b02ee05bccc6c619ea13091367a000023ee381#d1b02ee05bccc6c619ea13091367a000023ee381"
+source = "git+https://github.com/akiles-dev/probe-rs?rev=ca12f06218e3fd45944e326f839491d1aa216b79#ca12f06218e3fd45944e326f839491d1aa216b79"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2223,7 +2223,7 @@ dependencies = [
  "itertools",
  "jep106",
  "md-5",
- "nix 0.31.3",
+ "nix 0.32.0",
  "nusb",
  "object 0.40.0",
  "parking_lot 0.13.0",
@@ -2243,7 +2243,7 @@ dependencies = [
 [[package]]
 name = "probe-rs-debug"
 version = "0.32.0"
-source = "git+https://github.com/probe-rs/probe-rs?rev=d1b02ee05bccc6c619ea13091367a000023ee381#d1b02ee05bccc6c619ea13091367a000023ee381"
+source = "git+https://github.com/akiles-dev/probe-rs?rev=ca12f06218e3fd45944e326f839491d1aa216b79#ca12f06218e3fd45944e326f839491d1aa216b79"
 dependencies = [
  "addr2line 0.27.0",
  "bitfield",
@@ -2262,7 +2262,7 @@ dependencies = [
 [[package]]
 name = "probe-rs-target"
 version = "0.32.0"
-source = "git+https://github.com/probe-rs/probe-rs?rev=d1b02ee05bccc6c619ea13091367a000023ee381#d1b02ee05bccc6c619ea13091367a000023ee381"
+source = "git+https://github.com/akiles-dev/probe-rs?rev=ca12f06218e3fd45944e326f839491d1aa216b79#ca12f06218e3fd45944e326f839491d1aa216b79"
 dependencies = [
  "base64 0.23.1",
  "bincode",

@@ -54,7 +54,13 @@ pub fn list() -> Result<()> {
     }
     for probe in probes {
         let probe_type = probe.probe_type();
-        let probe_rs::probe::ProbeTransport::Usb(usb) = &probe.transport;
+        let usb = match &probe.transport {
+            probe_rs::probe::ProbeTransport::Usb(usb) => usb,
+            probe_rs::probe::ProbeTransport::Tcp(addr) => {
+                println!("{addr} -- {probe_type} {}", probe.identifier);
+                continue;
+            }
+        };
         println!(
             "{:04x}:{:04x}:{} -- {} {}",
             usb.vendor_id,
