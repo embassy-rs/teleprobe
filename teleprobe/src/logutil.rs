@@ -264,6 +264,16 @@ thread_local! {
      static CATCHING_UNWIND: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Run `f`, catching any panic instead of letting the panic hook abort the process.
+///
+/// The panic is still logged by the hook, so it ends up in an active [`with_capture`].
+pub fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, Box<dyn Any + Send>> {
+    let prev = CATCHING_UNWIND.with(|c| c.replace(true));
+    let res = std::panic::catch_unwind(AssertUnwindSafe(f));
+    CATCHING_UNWIND.with(|c| c.set(prev));
+    res
+}
+
 pin_project! {
     /// Future for the [`catch_unwind`](super::FutureExt::catch_unwind) method.
     #[derive(Debug)]

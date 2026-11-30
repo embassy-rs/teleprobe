@@ -43,10 +43,15 @@ async fn run_with_log_capture(
     let (ok, entries) = spawn_blocking(move || {
         // A disconnected HTTP waiter must not release a running worker's target.
         let _target_guard = target_guard;
-        crate::logutil::with_capture(|| match run() {
-            Ok(()) => true,
-            Err(e) => {
+        crate::logutil::with_capture(|| match crate::logutil::catch_panic(run) {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
                 error!("Run failed: {:?}", e);
+                false
+            }
+            // The panic hook has already logged the message and backtrace into the capture.
+            Err(_) => {
+                error!("Run failed: panicked");
                 false
             }
         })
@@ -432,6 +437,19 @@ mod tests {
             )
             .await
             .unwrap();
+            assert!(!ok);
+            assert!(target.try_lock().is_ok());
+        });
+    }
+
+    #[test]
+    fn panicking_worker_reports_failure_and_releases_target() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let target = Arc::new(Mutex::new(()));
+            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), || panic!("boom")))
+                .await
+                .unwrap();
             assert!(!ok);
             assert!(target.try_lock().is_ok());
         });
