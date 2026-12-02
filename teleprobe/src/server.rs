@@ -32,6 +32,11 @@ fn run_firmware_on_device(
     timeout: Duration,
     cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    // Don't bother connecting and flashing if another member already failed or the client disconnected.
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Cancelled");
+    }
+
     let mut sess = probe::connect(&probe)?;
 
     let opts = run::Options {
@@ -52,15 +57,17 @@ async fn spawn_captured_run(
     let (res, entries) = spawn_blocking(move || {
         // A disconnected HTTP waiter must not release a running worker's target.
         let _grant = grant;
-        crate::logutil::with_capture(|| match crate::logutil::catch_panic(|| run(cancel)) {
+        crate::logutil::with_capture(|| match crate::logutil::catch_panic(|| run(cancel.clone())) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
                 error!("Run failed: {:?}", e);
+                cancel.store(true, Ordering::Relaxed);
                 Err(format!("{:#}", e))
             }
             // The panic hook has already logged the message and backtrace into the capture.
             Err(_) => {
                 error!("Run failed: panicked");
+                cancel.store(true, Ordering::Relaxed);
                 Err("panicked".to_string())
             }
         })
@@ -821,6 +828,101 @@ targets:
                 .await
                 .unwrap();
             assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        });
+    }
+
+    #[test]
+    fn group_failure_cancels_remaining_members() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let scheduler = Scheduler::new();
+            let jobs: Vec<(String, BoxedRun)> = vec![
+                ("a".into(), Box::new(|_| anyhow::bail!("member failed"))),
+                (
+                    "b".into(),
+                    Box::new(|cancel| {
+                        let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+                        while !cancel.load(Ordering::Relaxed) {
+                            assert!(std::time::Instant::now() < deadline, "member b was not cancelled");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        anyhow::bail!("Cancelled")
+                    }),
+                ),
+            ];
+
+            let res = timeout(TEST_TIMEOUT, run_group_with_log_capture(scheduler.clone(), jobs))
+                .await
+                .unwrap();
+
+            assert!(!res.ok);
+            assert_eq!(res.members[0].reason.as_deref(), Some("member failed"));
+            assert_eq!(res.members[1].reason.as_deref(), Some("Cancelled"));
+            assert!(!scheduler.is_in_use("a"));
+            assert!(!scheduler.is_in_use("b"));
+        });
+    }
+
+    #[test]
+    fn group_panic_cancels_remaining_members() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let scheduler = Scheduler::new();
+            let jobs: Vec<(String, BoxedRun)> = vec![
+                ("a".into(), Box::new(|_| panic!("boom"))),
+                (
+                    "b".into(),
+                    Box::new(|cancel| {
+                        let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+                        while !cancel.load(Ordering::Relaxed) {
+                            assert!(std::time::Instant::now() < deadline, "member b was not cancelled");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        anyhow::bail!("Cancelled")
+                    }),
+                ),
+            ];
+
+            let res = timeout(TEST_TIMEOUT, run_group_with_log_capture(scheduler.clone(), jobs))
+                .await
+                .unwrap();
+
+            assert!(!res.ok);
+            assert_eq!(res.members[0].reason.as_deref(), Some("panicked"));
+            assert_eq!(res.members[1].reason.as_deref(), Some("Cancelled"));
+        });
+    }
+
+    #[test]
+    fn group_pass_does_not_cancel_remaining_members() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let scheduler = Scheduler::new();
+            let (done_a_tx, done_a_rx) = mpsc::channel();
+            let jobs: Vec<(String, BoxedRun)> = vec![
+                (
+                    "a".into(),
+                    Box::new(move |_| {
+                        done_a_tx.send(()).unwrap();
+                        Ok(())
+                    }),
+                ),
+                (
+                    "b".into(),
+                    Box::new(move |cancel| {
+                        done_a_rx.recv_timeout(TEST_TIMEOUT)?;
+                        std::thread::sleep(Duration::from_millis(20));
+                        assert!(!cancel.load(Ordering::Relaxed), "passing member cancelled group");
+                        Ok(())
+                    }),
+                ),
+            ];
+
+            let res = timeout(TEST_TIMEOUT, run_group_with_log_capture(scheduler, jobs))
+                .await
+                .unwrap();
+
+            assert!(res.ok);
         });
     }
 }
