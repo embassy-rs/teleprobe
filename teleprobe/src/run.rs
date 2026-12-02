@@ -11,6 +11,7 @@ use defmt_decoder::{DecodeError, Location, StreamDecoder, Table};
 use log::{info, warn};
 use object::ObjectSymbol;
 use object::read::{File as ElfFile, Object as _, ObjectSection as _};
+use parking_lot::{Condvar, Mutex};
 use probe_rs::config::{MemoryRegion, Registry};
 use probe_rs::flashing::{DownloadOptions, ElfLoader, ElfOptions, ImageContext};
 use probe_rs::{Core, MemoryInterface, RegisterId, Session};
@@ -28,9 +29,68 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 
 const POLL_SLEEP_MILLIS: u64 = 100;
 
+/// Synchronizes a group of runs so every member finishes flashing and setup
+/// before any core starts executing.
+///
+/// Calling [`abort`](Self::abort) wakes waiting members with a cancellation
+/// error so a failure or client disconnect never leaves another member stuck.
+pub struct StartBarrier {
+    total: usize,
+    state: Mutex<BarrierState>,
+    cvar: Condvar,
+}
+
+struct BarrierState {
+    arrived: usize,
+    aborted: bool,
+}
+
+impl StartBarrier {
+    pub fn new(total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            state: Mutex::new(BarrierState {
+                arrived: 0,
+                aborted: false,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub fn wait(&self) -> anyhow::Result<()> {
+        let mut state = self.state.lock();
+        if state.aborted {
+            bail!("Cancelled");
+        }
+        state.arrived += 1;
+
+        if state.arrived >= self.total {
+            self.cvar.notify_all();
+            return Ok(());
+        }
+        while !state.aborted && state.arrived < self.total {
+            self.cvar.wait(&mut state);
+        }
+        if state.aborted {
+            bail!("Cancelled");
+        }
+
+        Ok(())
+    }
+
+    pub fn abort(&self) {
+        let mut state = self.state.lock();
+        if !state.aborted {
+            state.aborted = true;
+            self.cvar.notify_all();
+        }
+    }
+}
+
 pub struct Options {
     pub do_flash: bool,
-    pub deadline: Option<Instant>,
+    /// Execution time limit, measured from when the core starts running (after flashing and any start barrier).
+    pub timeout: Option<Duration>,
     /// Skip the post-load `reset_and_halt` that normally happens right before
     /// PC/SP/VTOR are written. Some chips (e.g. NXP RT685S, RP23xx) power-cycle
     /// on-chip SRAM during a warm reset, which corrupts the program we just
@@ -41,15 +101,18 @@ pub struct Options {
     pub skip_reset: bool,
     /// When set, the run halts the core and fails at the next poll.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// If set, wait at this barrier after flashing/setup before starting the core.
+    pub start_barrier: Option<Arc<StartBarrier>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             do_flash: true,
-            deadline: None,
+            timeout: None,
             skip_reset: false,
             cancel: None,
+            start_barrier: None,
         }
     }
 }
@@ -225,6 +288,17 @@ impl Runner {
                 core.set_hw_breakpoint((vector_table.hard_fault & !THUMB_BIT) as _)?;
             }
 
+            if let Some(barrier) = &opts.start_barrier {
+                info!("waiting for group members to finish flashing...");
+                barrier.wait()?;
+            }
+
+            if let Some(cancel) = &opts.cancel
+                && cancel.load(Ordering::Relaxed)
+            {
+                bail!("Cancelled");
+            }
+
             core.run()?;
         }
 
@@ -311,10 +385,11 @@ impl Runner {
     }
 
     fn run(&mut self, sess: &mut Session) -> anyhow::Result<()> {
+        let deadline = self.opts.timeout.map(|t| Instant::now() + t);
         let mut was_halted = false;
 
         loop {
-            if let Some(deadline) = self.opts.deadline
+            if let Some(deadline) = deadline
                 && Instant::now() > deadline
             {
                 warn!("Deadline exceeded!");
@@ -571,10 +646,13 @@ struct VectorTable {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     use object::write::{Object, Symbol, SymbolSection};
     use object::{Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
-    use super::{ElfFile, get_defmt_table_from, get_vector_table_from};
+    use super::{ElfFile, StartBarrier, get_defmt_table_from, get_vector_table_from};
 
     fn elf(sections: &[(&str, &[u8])], symbols: &[&str]) -> Vec<u8> {
         let mut elf = Object::new(BinaryFormat::Elf, Architecture::Arm, Endianness::Little);
@@ -657,5 +735,58 @@ mod tests {
             assert_eq!(table.reset, 0x2000_0101);
             assert_eq!(table.hard_fault, 0x2000_0301);
         }
+    }
+
+    #[test]
+    fn start_barrier_releases_all_waiters_together() {
+        let barrier = StartBarrier::new(2);
+        let (passed_tx, passed_rx) = mpsc::channel();
+
+        let t1 = std::thread::spawn({
+            let barrier = barrier.clone();
+            move || {
+                barrier.wait().unwrap();
+                passed_tx.send(Instant::now()).unwrap();
+            }
+        });
+
+        // Give t1 time to reach the barrier before t2 arrives.
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(passed_rx.try_recv().is_err(), "t1 passed before t2 arrived");
+
+        let t2_arrived = Instant::now();
+        barrier.wait().unwrap();
+        let t1_passed = passed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        t1.join().unwrap();
+
+        assert!(t1_passed >= t2_arrived);
+    }
+
+    #[test]
+    fn start_barrier_abort_wakes_waiters() {
+        let barrier = StartBarrier::new(2);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let t1 = std::thread::spawn({
+            let barrier = barrier.clone();
+            move || {
+                let res = barrier.wait();
+                done_tx.send(res).unwrap();
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        barrier.abort();
+
+        let res = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        t1.join().unwrap();
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn start_barrier_abort_before_wait_fails_immediately() {
+        let barrier = StartBarrier::new(2);
+        barrier.abort();
+        assert!(barrier.wait().is_err());
     }
 }
