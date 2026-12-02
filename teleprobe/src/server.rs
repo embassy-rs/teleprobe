@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::bail;
 use bytes::Bytes;
@@ -22,6 +22,7 @@ use crate::auth::oidc::Client;
 use crate::config::{Auth, Config, OidcAuthRule, Target};
 #[cfg(target_os = "linux")]
 use crate::probe::power_enable;
+use crate::run::StartBarrier;
 use crate::scheduler::{Grant, Scheduler};
 use crate::util::ondrop::OnDrop;
 use crate::{api, probe, run};
@@ -31,6 +32,7 @@ fn run_firmware_on_device(
     probe: probe::Opts,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
+    start_barrier: Option<Arc<StartBarrier>>,
 ) -> anyhow::Result<()> {
     // Don't bother connecting and flashing if another member already failed or the client disconnected.
     if cancel.load(Ordering::Relaxed) {
@@ -40,8 +42,9 @@ fn run_firmware_on_device(
     let mut sess = probe::connect(&probe)?;
 
     let opts = run::Options {
-        deadline: Some(Instant::now() + timeout),
+        timeout: Some(timeout),
         cancel: Some(cancel),
+        start_barrier,
         ..Default::default()
     };
     run::run(&mut sess, &elf, opts)?;
@@ -52,6 +55,7 @@ fn run_firmware_on_device(
 async fn spawn_captured_run(
     grant: Arc<Grant>,
     cancel: Arc<AtomicBool>,
+    barrier: Option<Arc<StartBarrier>>,
     run: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + Send + 'static,
 ) -> (Result<(), String>, String) {
     let (res, entries) = spawn_blocking(move || {
@@ -62,12 +66,18 @@ async fn spawn_captured_run(
             Ok(Err(e)) => {
                 error!("Run failed: {:?}", e);
                 cancel.store(true, Ordering::Relaxed);
+                if let Some(barrier) = &barrier {
+                    barrier.abort();
+                }
                 Err(format!("{:#}", e))
             }
             // The panic hook has already logged the message and backtrace into the capture.
             Err(_) => {
                 error!("Run failed: panicked");
                 cancel.store(true, Ordering::Relaxed);
+                if let Some(barrier) = &barrier {
+                    barrier.abort();
+                }
                 Err("panicked".to_string())
             }
         })
@@ -98,28 +108,38 @@ async fn run_with_log_capture(
         move || cancel.store(true, Ordering::Relaxed)
     });
 
-    let (res, logs) = spawn_captured_run(grant, cancel, run).await;
+    let (res, logs) = spawn_captured_run(grant, cancel, None, run).await;
 
     (res.is_ok(), logs.into_bytes())
 }
 
 async fn run_group_with_log_capture<F>(scheduler: Arc<Scheduler>, members: Vec<(String, F)>) -> api::RunResponse
 where
-    F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + Send + 'static,
+    F: FnOnce(Arc<AtomicBool>, Option<Arc<StartBarrier>>) -> anyhow::Result<()> + Send + 'static,
 {
     let targets = members.iter().map(|(name, _)| name.clone()).collect();
     let grant = Arc::new(scheduler.acquire(targets).await);
+    let barrier = (members.len() > 1).then(|| StartBarrier::new(members.len()));
 
-    // If the client disconnects, this future is dropped; cancel every member so the
-    // group's targets are freed early. After a normal finish, this does nothing.
+    // If the client disconnects, this future is dropped; cancel every member and abort
+    // the start barrier so waiting members wake up and the targets are freed early.
     let cancel = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = OnDrop::new({
         let cancel = cancel.clone();
-        move || cancel.store(true, Ordering::Relaxed)
+        let barrier = barrier.clone();
+        move || {
+            cancel.store(true, Ordering::Relaxed);
+            if let Some(barrier) = &barrier {
+                barrier.abort();
+            }
+        }
     });
 
     let runs = members.into_iter().map(|(target, run)| {
-        let run = spawn_captured_run(grant.clone(), cancel.clone(), run);
+        let member_barrier = barrier.clone();
+        let run = spawn_captured_run(grant.clone(), cancel.clone(), barrier.clone(), move |cancel| {
+            run(cancel, member_barrier)
+        });
         async move {
             let (res, logs) = run.await;
             api::MemberResult {
@@ -274,7 +294,7 @@ async fn handle_run(name: String, args: RunArgs, elf: Bytes, cx: Arc<Mutex<Conte
     };
 
     let (ok, logs) = run_with_log_capture(scheduler, target.name, move |cancel| {
-        run_firmware_on_device(elf, probe, timeout, cancel)
+        run_firmware_on_device(elf, probe, timeout, cancel, None)
     })
     .await;
     let status = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
@@ -316,7 +336,7 @@ async fn handle_run_group(args: RunArgs, body: Bytes, cx: Arc<Mutex<Context>>) -
         .map(|(target, elf)| {
             let probe = probe_opts(&target);
             let elf = Bytes::from(elf);
-            let run = move |cancel| run_firmware_on_device(elf, probe, timeout, cancel);
+            let run = move |cancel, start_barrier| run_firmware_on_device(elf, probe, timeout, cancel, start_barrier);
             (target.name, run)
         })
         .collect();
@@ -636,7 +656,10 @@ mod tests {
         });
     }
 
-    type BoxedRun = Box<dyn FnOnce(Arc<std::sync::atomic::AtomicBool>) -> anyhow::Result<()> + Send>;
+    type BoxedRun = Box<
+        dyn FnOnce(Arc<std::sync::atomic::AtomicBool>, Option<Arc<crate::run::StartBarrier>>) -> anyhow::Result<()>
+            + Send,
+    >;
 
     #[test]
     fn group_runs_members_concurrently_and_preserves_order() {
@@ -649,7 +672,7 @@ mod tests {
                     "b".into(),
                     Box::new({
                         let barrier = barrier.clone();
-                        move |_| {
+                        move |_, _| {
                             barrier.wait();
                             Ok(())
                         }
@@ -659,7 +682,7 @@ mod tests {
                     "a".into(),
                     Box::new({
                         let barrier = barrier.clone();
-                        move |_| {
+                        move |_, _| {
                             barrier.wait();
                             Ok(())
                         }
@@ -690,8 +713,8 @@ mod tests {
         runtime.block_on(async {
             let scheduler = Scheduler::new();
             let jobs: Vec<(String, BoxedRun)> = vec![
-                ("a".into(), Box::new(|_| Ok(()))),
-                ("b".into(), Box::new(|_| anyhow::bail!("firmware crashed"))),
+                ("a".into(), Box::new(|_, _| Ok(()))),
+                ("b".into(), Box::new(|_, _| anyhow::bail!("firmware crashed"))),
             ];
 
             let res = timeout(TEST_TIMEOUT, run_group_with_log_capture(scheduler.clone(), jobs))
@@ -723,7 +746,7 @@ mod tests {
             let jobs: Vec<(String, BoxedRun)> = vec![
                 (
                     "a".into(),
-                    Box::new(move |cancel| {
+                    Box::new(move |cancel, _| {
                         started_a_tx.send(()).unwrap();
                         release_a_rx.recv_timeout(TEST_TIMEOUT)?;
                         obs_a_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
@@ -732,7 +755,7 @@ mod tests {
                 ),
                 (
                     "b".into(),
-                    Box::new(move |cancel| {
+                    Box::new(move |cancel, _| {
                         started_b_tx.send(()).unwrap();
                         release_b_rx.recv_timeout(TEST_TIMEOUT)?;
                         obs_b_tx.send(cancel.load(Ordering::Relaxed)).unwrap();
@@ -837,10 +860,10 @@ targets:
         runtime.block_on(async {
             let scheduler = Scheduler::new();
             let jobs: Vec<(String, BoxedRun)> = vec![
-                ("a".into(), Box::new(|_| anyhow::bail!("member failed"))),
+                ("a".into(), Box::new(|_, _| anyhow::bail!("member failed"))),
                 (
                     "b".into(),
-                    Box::new(|cancel| {
+                    Box::new(|cancel, _| {
                         let deadline = std::time::Instant::now() + TEST_TIMEOUT;
                         while !cancel.load(Ordering::Relaxed) {
                             assert!(std::time::Instant::now() < deadline, "member b was not cancelled");
@@ -869,10 +892,10 @@ targets:
         runtime.block_on(async {
             let scheduler = Scheduler::new();
             let jobs: Vec<(String, BoxedRun)> = vec![
-                ("a".into(), Box::new(|_| panic!("boom"))),
+                ("a".into(), Box::new(|_, _| panic!("boom"))),
                 (
                     "b".into(),
-                    Box::new(|cancel| {
+                    Box::new(|cancel, _| {
                         let deadline = std::time::Instant::now() + TEST_TIMEOUT;
                         while !cancel.load(Ordering::Relaxed) {
                             assert!(std::time::Instant::now() < deadline, "member b was not cancelled");
@@ -902,14 +925,14 @@ targets:
             let jobs: Vec<(String, BoxedRun)> = vec![
                 (
                     "a".into(),
-                    Box::new(move |_| {
+                    Box::new(move |_, _| {
                         done_a_tx.send(()).unwrap();
                         Ok(())
                     }),
                 ),
                 (
                     "b".into(),
-                    Box::new(move |cancel| {
+                    Box::new(move |cancel, _| {
                         done_a_rx.recv_timeout(TEST_TIMEOUT)?;
                         std::thread::sleep(Duration::from_millis(20));
                         assert!(!cancel.load(Ordering::Relaxed), "passing member cancelled group");
@@ -923,6 +946,138 @@ targets:
                 .unwrap();
 
             assert!(res.ok);
+        });
+    }
+
+    #[test]
+    fn group_start_barrier_synchronizes_fast_and_slow_setup() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let scheduler = Scheduler::new();
+            let (a_started_tx, a_started_rx) = mpsc::channel();
+            let (b_setup_done_tx, b_setup_done_rx) = mpsc::channel();
+
+            let jobs: Vec<(String, BoxedRun)> = vec![
+                (
+                    "a".into(),
+                    Box::new(move |_, barrier| {
+                        barrier.expect("group barrier").wait()?;
+                        a_started_tx.send(std::time::Instant::now()).unwrap();
+                        Ok(())
+                    }),
+                ),
+                (
+                    "b".into(),
+                    Box::new(move |_, barrier| {
+                        std::thread::sleep(Duration::from_millis(40));
+                        b_setup_done_tx.send(std::time::Instant::now()).unwrap();
+                        barrier.expect("group barrier").wait()?;
+                        Ok(())
+                    }),
+                ),
+            ];
+
+            let res = timeout(TEST_TIMEOUT, run_group_with_log_capture(scheduler, jobs))
+                .await
+                .unwrap();
+
+            assert!(res.ok);
+            let a_started = a_started_rx.recv().unwrap();
+            let b_setup_done = b_setup_done_rx.recv().unwrap();
+            assert!(
+                a_started >= b_setup_done,
+                "fast member started before slow setup finished"
+            );
+        });
+    }
+
+    #[test]
+    fn group_setup_failure_aborts_start_barrier() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let scheduler = Scheduler::new();
+            let jobs: Vec<(String, BoxedRun)> = vec![
+                (
+                    "a".into(),
+                    Box::new(|_, barrier| {
+                        barrier.expect("group barrier").wait()?;
+                        Ok(())
+                    }),
+                ),
+                (
+                    "b".into(),
+                    Box::new(|_, _| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        anyhow::bail!("flash failed")
+                    }),
+                ),
+            ];
+
+            let res = timeout(TEST_TIMEOUT, run_group_with_log_capture(scheduler.clone(), jobs))
+                .await
+                .unwrap();
+
+            assert!(!res.ok);
+            assert_eq!(res.members[0].reason.as_deref(), Some("Cancelled"));
+            assert_eq!(res.members[1].reason.as_deref(), Some("flash failed"));
+            assert!(!scheduler.is_in_use("a"));
+            assert!(!scheduler.is_in_use("b"));
+        });
+    }
+
+    #[test]
+    fn group_disconnect_aborts_start_barrier() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let scheduler = Scheduler::new();
+            let (a_at_barrier_tx, a_at_barrier_rx) = oneshot::channel();
+            let (a_exited_tx, a_exited_rx) = oneshot::channel();
+            let (b_flashing_tx, b_flashing_rx) = oneshot::channel();
+            let (b_finish_flash_tx, b_finish_flash_rx) = mpsc::channel();
+            let (b_exited_tx, b_exited_rx) = oneshot::channel();
+
+            let jobs: Vec<(String, BoxedRun)> = vec![
+                (
+                    "a".into(),
+                    Box::new(move |_, barrier| {
+                        a_at_barrier_tx.send(()).unwrap();
+                        let res = barrier.expect("group barrier").wait();
+                        a_exited_tx.send(res.is_err()).unwrap();
+                        res
+                    }),
+                ),
+                (
+                    "b".into(),
+                    Box::new(move |_, barrier| {
+                        b_flashing_tx.send(()).unwrap();
+                        b_finish_flash_rx.recv_timeout(TEST_TIMEOUT)?;
+                        let res = barrier.expect("group barrier").wait();
+                        b_exited_tx.send(res.is_err()).unwrap();
+                        res
+                    }),
+                ),
+            ];
+
+            let request = tokio::spawn(run_group_with_log_capture(scheduler.clone(), jobs));
+            timeout(TEST_TIMEOUT, a_at_barrier_rx).await.unwrap().unwrap();
+            timeout(TEST_TIMEOUT, b_flashing_rx).await.unwrap().unwrap();
+
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+
+            // Member a wakes up from the barrier immediately, even while b is still flashing.
+            assert!(timeout(TEST_TIMEOUT, a_exited_rx).await.unwrap().unwrap());
+            assert!(scheduler.is_in_use("a"));
+            assert!(scheduler.is_in_use("b"));
+
+            // Once b finishes flashing and hits the barrier, it also exits and targets are released.
+            b_finish_flash_tx.send(()).unwrap();
+            assert!(timeout(TEST_TIMEOUT, b_exited_rx).await.unwrap().unwrap());
+
+            let grant = timeout(TEST_TIMEOUT, scheduler.acquire(vec!["a".into(), "b".into()]))
+                .await
+                .unwrap();
+            drop(grant);
         });
     }
 }
