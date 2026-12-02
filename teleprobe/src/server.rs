@@ -11,7 +11,6 @@ use log::{error, info};
 use parking_lot::Mutex;
 use probe_rs::probe::list::Lister;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
 use warp::http::StatusCode;
 use warp::reply::{html, with_status};
@@ -22,6 +21,7 @@ use crate::auth::oidc::Client;
 use crate::config::{Auth, Config, OidcAuthRule};
 #[cfg(target_os = "linux")]
 use crate::probe::power_enable;
+use crate::scheduler::Scheduler;
 use crate::util::ondrop::OnDrop;
 use crate::{api, probe, run};
 
@@ -44,10 +44,11 @@ fn run_firmware_on_device(
 }
 
 async fn run_with_log_capture(
-    target_mutex: Arc<AsyncMutex<()>>,
+    scheduler: Arc<Scheduler>,
+    target: String,
     run: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + Send + 'static,
 ) -> (bool, Vec<u8>) {
-    let target_guard = target_mutex.lock_owned().await;
+    let grant = scheduler.acquire(vec![target]).await;
 
     // If the client disconnects, this future is dropped, and nobody is waiting for the result.
     // Cancel the run so the target is freed early. After a normal finish, this does nothing.
@@ -59,7 +60,7 @@ async fn run_with_log_capture(
 
     let (ok, entries) = spawn_blocking(move || {
         // A disconnected HTTP waiter must not release a running worker's target.
-        let _target_guard = target_guard;
+        let _grant = grant;
         crate::logutil::with_capture(|| match crate::logutil::catch_panic(|| run(cancel)) {
             Ok(Ok(())) => true,
             Ok(Err(e)) => {
@@ -197,12 +198,7 @@ async fn handle_run(name: String, args: RunArgs, elf: Bytes, cx: Arc<Mutex<Conte
         }
     };
 
-    let target_mutex = cx
-        .lock()
-        .target_locks
-        .entry(target.name.clone())
-        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-        .clone();
+    let scheduler = cx.lock().scheduler.clone();
 
     let probe = probe::Opts {
         chip: target.chip.clone(),
@@ -220,7 +216,7 @@ async fn handle_run(name: String, args: RunArgs, elf: Bytes, cx: Arc<Mutex<Conte
         Duration::from_secs(args.timeout.unwrap_or(config.default_timeout).min(config.max_timeout))
     };
 
-    let (ok, logs) = run_with_log_capture(target_mutex, move |cancel| {
+    let (ok, logs) = run_with_log_capture(scheduler, target.name, move |cancel| {
         run_firmware_on_device(elf, probe, timeout, cancel)
     })
     .await;
@@ -301,7 +297,7 @@ async fn handle_home(cx: Arc<Mutex<Context>>) -> Result<impl Reply, Rejection> {
 struct Context {
     oidc_client: Option<oidc::Client>,
     config: Config,
-    target_locks: HashMap<String, Arc<AsyncMutex<()>>>,
+    scheduler: Arc<Scheduler>,
 }
 
 pub async fn serve(port: u16) -> anyhow::Result<()> {
@@ -325,7 +321,7 @@ pub async fn serve(port: u16) -> anyhow::Result<()> {
     let context: Arc<Mutex<Context>> = Arc::new(Mutex::new(Context {
         oidc_client,
         config,
-        target_locks: HashMap::new(),
+        scheduler: Scheduler::new(),
     }));
 
     let target_run = warp::path!("targets" / String / "run")
@@ -361,14 +357,15 @@ fn with_val<T: Clone + Send>(val: T) -> impl Filter<Extract = (T,), Error = std:
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use tokio::runtime::Builder;
-    use tokio::sync::{Mutex, oneshot};
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
 
     use super::run_with_log_capture;
+    use crate::scheduler::Scheduler;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -376,10 +373,10 @@ mod tests {
     fn cancelling_running_request_keeps_target_locked_until_worker_finishes() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let target = Arc::new(Mutex::new(()));
+            let scheduler = Scheduler::new();
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = mpsc::channel();
-            let request = tokio::spawn(run_with_log_capture(target.clone(), move |_| {
+            let request = tokio::spawn(run_with_log_capture(scheduler.clone(), "a".into(), move |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(TEST_TIMEOUT)?;
                 Ok(())
@@ -388,12 +385,14 @@ mod tests {
             timeout(TEST_TIMEOUT, started_rx).await.unwrap().unwrap();
             request.abort();
             let cancelled = request.await.unwrap_err().is_cancelled();
-            let still_locked = target.try_lock().is_err();
+            let still_locked = scheduler.is_in_use("a");
 
             // Let the worker exit before asserting, including on the broken path.
             release_tx.send(()).unwrap();
-            let guard = timeout(TEST_TIMEOUT, target.lock()).await.unwrap();
-            drop(guard);
+            let grant = timeout(TEST_TIMEOUT, scheduler.acquire(vec!["a".into()]))
+                .await
+                .unwrap();
+            drop(grant);
 
             assert!(cancelled);
             assert!(still_locked, "cancellation released a running worker's target");
@@ -404,11 +403,11 @@ mod tests {
     fn cancelling_running_request_signals_worker_cancel() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let target = Arc::new(Mutex::new(()));
+            let scheduler = Scheduler::new();
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let (observed_tx, observed_rx) = oneshot::channel();
-            let request = tokio::spawn(run_with_log_capture(target.clone(), move |cancel| {
+            let request = tokio::spawn(run_with_log_capture(scheduler.clone(), "a".into(), move |cancel| {
                 let before_abort = cancel.load(Ordering::Relaxed);
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(TEST_TIMEOUT)?;
@@ -424,8 +423,10 @@ mod tests {
 
             release_tx.send(()).unwrap();
             let (before_abort, after_abort) = timeout(TEST_TIMEOUT, observed_rx).await.unwrap().unwrap();
-            let guard = timeout(TEST_TIMEOUT, target.lock()).await.unwrap();
-            drop(guard);
+            let grant = timeout(TEST_TIMEOUT, scheduler.acquire(vec!["a".into()]))
+                .await
+                .unwrap();
+            drop(grant);
 
             assert!(!before_abort);
             assert!(after_abort, "cancellation did not signal the running worker");
@@ -449,14 +450,14 @@ mod tests {
 
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let target = Arc::new(Mutex::new(()));
-            let guard = target.lock().await;
+            let scheduler = Scheduler::new();
+            let grant = scheduler.acquire(vec!["a".into()]).await;
             let (dropped_tx, dropped_rx) = oneshot::channel();
             let mut witness = InvocationWitness {
                 invoked: false,
                 dropped: Some(dropped_tx),
             };
-            let mut request = Box::pin(run_with_log_capture(target.clone(), move |_| {
+            let mut request = Box::pin(run_with_log_capture(scheduler.clone(), "a".into(), move |_| {
                 witness.invoked = true;
                 drop(witness);
                 Ok(())
@@ -464,12 +465,14 @@ mod tests {
 
             assert!(futures::poll!(request.as_mut()).is_pending());
             drop(request);
-            drop(guard);
+            drop(grant);
             let invoked = timeout(TEST_TIMEOUT, dropped_rx).await.unwrap().unwrap();
-            let guard = timeout(TEST_TIMEOUT, target.lock()).await.unwrap();
+            let grant = timeout(TEST_TIMEOUT, scheduler.acquire(vec!["a".into()]))
+                .await
+                .unwrap();
 
             assert!(!invoked);
-            drop(guard);
+            drop(grant);
         });
     }
 
@@ -477,21 +480,24 @@ mod tests {
     fn completed_workers_release_target_and_report_outcome() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let target = Arc::new(Mutex::new(()));
-            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), |_| Ok(())))
-                .await
-                .unwrap();
+            let scheduler = Scheduler::new();
+            let (ok, _) = timeout(
+                TEST_TIMEOUT,
+                run_with_log_capture(scheduler.clone(), "a".into(), |_| Ok(())),
+            )
+            .await
+            .unwrap();
             assert!(ok);
-            assert!(target.try_lock().is_ok());
+            assert!(!scheduler.is_in_use("a"));
 
             let (ok, _) = timeout(
                 TEST_TIMEOUT,
-                run_with_log_capture(target.clone(), |_| anyhow::bail!("execution failed")),
+                run_with_log_capture(scheduler.clone(), "a".into(), |_| anyhow::bail!("execution failed")),
             )
             .await
             .unwrap();
             assert!(!ok);
-            assert!(target.try_lock().is_ok());
+            assert!(!scheduler.is_in_use("a"));
         });
     }
 
@@ -499,12 +505,15 @@ mod tests {
     fn panicking_worker_reports_failure_and_releases_target() {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let target = Arc::new(Mutex::new(()));
-            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), |_| panic!("boom")))
-                .await
-                .unwrap();
+            let scheduler = Scheduler::new();
+            let (ok, _) = timeout(
+                TEST_TIMEOUT,
+                run_with_log_capture(scheduler.clone(), "a".into(), |_| panic!("boom")),
+            )
+            .await
+            .unwrap();
             assert!(!ok);
-            assert!(target.try_lock().is_ok());
+            assert!(!scheduler.is_in_use("a"));
         });
     }
 }
