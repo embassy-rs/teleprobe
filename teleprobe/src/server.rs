@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -21,13 +22,20 @@ use crate::auth::oidc::Client;
 use crate::config::{Auth, Config, OidcAuthRule};
 #[cfg(target_os = "linux")]
 use crate::probe::power_enable;
+use crate::util::ondrop::OnDrop;
 use crate::{api, probe, run};
 
-fn run_firmware_on_device(elf: Bytes, probe: probe::Opts, timeout: Duration) -> anyhow::Result<()> {
+fn run_firmware_on_device(
+    elf: Bytes,
+    probe: probe::Opts,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     let mut sess = probe::connect(&probe)?;
 
     let opts = run::Options {
         deadline: Some(Instant::now() + timeout),
+        cancel: Some(cancel),
         ..Default::default()
     };
     run::run(&mut sess, &elf, opts)?;
@@ -37,13 +45,22 @@ fn run_firmware_on_device(elf: Bytes, probe: probe::Opts, timeout: Duration) -> 
 
 async fn run_with_log_capture(
     target_mutex: Arc<AsyncMutex<()>>,
-    run: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    run: impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<()> + Send + 'static,
 ) -> (bool, Vec<u8>) {
     let target_guard = target_mutex.lock_owned().await;
+
+    // If the client disconnects, this future is dropped, and nobody is waiting for the result.
+    // Cancel the run so the target is freed early. After a normal finish, this does nothing.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = OnDrop::new({
+        let cancel = cancel.clone();
+        move || cancel.store(true, Ordering::Relaxed)
+    });
+
     let (ok, entries) = spawn_blocking(move || {
         // A disconnected HTTP waiter must not release a running worker's target.
         let _target_guard = target_guard;
-        crate::logutil::with_capture(|| match crate::logutil::catch_panic(run) {
+        crate::logutil::with_capture(|| match crate::logutil::catch_panic(|| run(cancel)) {
             Ok(Ok(())) => true,
             Ok(Err(e)) => {
                 error!("Run failed: {:?}", e);
@@ -203,7 +220,10 @@ async fn handle_run(name: String, args: RunArgs, elf: Bytes, cx: Arc<Mutex<Conte
         Duration::from_secs(args.timeout.unwrap_or(config.default_timeout).min(config.max_timeout))
     };
 
-    let (ok, logs) = run_with_log_capture(target_mutex, move || run_firmware_on_device(elf, probe, timeout)).await;
+    let (ok, logs) = run_with_log_capture(target_mutex, move |cancel| {
+        run_firmware_on_device(elf, probe, timeout, cancel)
+    })
+    .await;
     let status = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
 
     Ok(with_status(logs, status))
@@ -340,6 +360,7 @@ fn with_val<T: Clone + Send>(val: T) -> impl Filter<Extract = (T,), Error = std:
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
@@ -358,7 +379,7 @@ mod tests {
             let target = Arc::new(Mutex::new(()));
             let (started_tx, started_rx) = oneshot::channel();
             let (release_tx, release_rx) = mpsc::channel();
-            let request = tokio::spawn(run_with_log_capture(target.clone(), move || {
+            let request = tokio::spawn(run_with_log_capture(target.clone(), move |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(TEST_TIMEOUT)?;
                 Ok(())
@@ -376,6 +397,38 @@ mod tests {
 
             assert!(cancelled);
             assert!(still_locked, "cancellation released a running worker's target");
+        });
+    }
+
+    #[test]
+    fn cancelling_running_request_signals_worker_cancel() {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let target = Arc::new(Mutex::new(()));
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (observed_tx, observed_rx) = oneshot::channel();
+            let request = tokio::spawn(run_with_log_capture(target.clone(), move |cancel| {
+                let before_abort = cancel.load(Ordering::Relaxed);
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(TEST_TIMEOUT)?;
+                observed_tx
+                    .send((before_abort, cancel.load(Ordering::Relaxed)))
+                    .unwrap();
+                Ok(())
+            }));
+
+            timeout(TEST_TIMEOUT, started_rx).await.unwrap().unwrap();
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+
+            release_tx.send(()).unwrap();
+            let (before_abort, after_abort) = timeout(TEST_TIMEOUT, observed_rx).await.unwrap().unwrap();
+            let guard = timeout(TEST_TIMEOUT, target.lock()).await.unwrap();
+            drop(guard);
+
+            assert!(!before_abort);
+            assert!(after_abort, "cancellation did not signal the running worker");
         });
     }
 
@@ -403,7 +456,7 @@ mod tests {
                 invoked: false,
                 dropped: Some(dropped_tx),
             };
-            let mut request = Box::pin(run_with_log_capture(target.clone(), move || {
+            let mut request = Box::pin(run_with_log_capture(target.clone(), move |_| {
                 witness.invoked = true;
                 drop(witness);
                 Ok(())
@@ -425,7 +478,7 @@ mod tests {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let target = Arc::new(Mutex::new(()));
-            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), || Ok(())))
+            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), |_| Ok(())))
                 .await
                 .unwrap();
             assert!(ok);
@@ -433,7 +486,7 @@ mod tests {
 
             let (ok, _) = timeout(
                 TEST_TIMEOUT,
-                run_with_log_capture(target.clone(), || anyhow::bail!("execution failed")),
+                run_with_log_capture(target.clone(), |_| anyhow::bail!("execution failed")),
             )
             .await
             .unwrap();
@@ -447,7 +500,7 @@ mod tests {
         let runtime = Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let target = Arc::new(Mutex::new(()));
-            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), || panic!("boom")))
+            let (ok, _) = timeout(TEST_TIMEOUT, run_with_log_capture(target.clone(), |_| panic!("boom")))
                 .await
                 .unwrap();
             assert!(!ok);
