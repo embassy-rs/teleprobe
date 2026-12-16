@@ -28,7 +28,7 @@ pub struct Command {
 
 #[derive(clap::Parser)]
 struct Credentials {
-    #[clap(long, env = "TELEPROBE_TOKEN")]
+    #[clap(long, env = "TELEPROBE_TOKEN", hide_env_values = true)]
     token: String,
 
     #[clap(long, env = "TELEPROBE_HOST")]
