@@ -73,7 +73,7 @@ struct Runner {
 
     di: DebugInfo,
 
-    exports: BTreeMap<String, u32>,
+    exports: BTreeMap<String, (u32, u64)>,
 }
 
 unsafe fn fuck_it<'b, T>(wtf: &T) -> &'b T {
@@ -358,8 +358,10 @@ impl Runner {
         }
 
         // Look up exported symbols
-        for (symbol, addr) in &self.exports {
-            let mut buf = [0; 64];
+        for (symbol, (addr, size)) in &self.exports {
+            // Symbol size 0 means unknown; fall back to a fixed buffer.
+            let len = if *size > 0 { *size as usize } else { 64 };
+            let mut buf = vec![0; len];
             /*
             // XXX: Ideally we should use demangling information to
             // either handle references ie bytestrings are stored as
@@ -370,7 +372,7 @@ impl Runner {
             */
             // TODO: Error handling?
             let _ = core.read(*addr as u64, &mut buf).unwrap();
-            match String::from_utf8(buf.to_vec()) {
+            match String::from_utf8(buf) {
                 Ok(s) => {
                     info!("Found: {} -> {}", symbol, s);
                 }
@@ -588,12 +590,12 @@ fn get_rtt_main_from(elf: &ElfFile) -> anyhow::Result<(Option<u32>, u32)> {
     Ok((rtt, main.ok_or_else(|| anyhow!("`main` symbol not found"))?))
 }
 
-/// Build a map of exported variable names to their addresses, using the
-/// addresses listed in the `.teleprobe.export` section.
+/// Build a map of exported variable names to their address and size, using
+/// the addresses listed in the `.teleprobe.export` section.
 ///
 /// Each address in the section is matched against the ELF symbol table to
-/// recover the variable's name.
-fn get_exports_from(elf: &ElfFile) -> anyhow::Result<BTreeMap<String, u32>> {
+/// recover the variable's name and size.
+fn get_exports_from(elf: &ElfFile) -> anyhow::Result<BTreeMap<String, (u32, u64)>> {
     let mut exports = BTreeMap::new();
 
     let Some(section) = elf.section_by_name(".teleprobe.export") else {
@@ -626,7 +628,7 @@ fn get_exports_from(elf: &ElfFile) -> anyhow::Result<BTreeMap<String, u32>> {
             continue;
         }
 
-        exports.insert(name.to_string(), addr);
+        exports.insert(name.to_string(), (addr, symbol.size()));
         info!("Found match for addr {addr:?} -> {name:?}");
     }
 
