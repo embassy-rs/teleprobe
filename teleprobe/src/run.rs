@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::TryInto;
 use std::fmt::Write;
 use std::io::Cursor;
@@ -100,33 +100,7 @@ impl Runner {
 
         // Build a map of exported variables, based on addresses found in the
         // '.teleprobe.export' section.
-        let mut export_map = BTreeMap::new();
-
-        if let Some(section) = elf.section_by_name(".teleprobe.export") {
-            let ptrs = section
-                .data()?
-                .chunks_exact(4)
-                .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-                .collect::<Vec<_>>();
-
-            if ptrs.len() > 0 {
-                info!("Found {} exported variables: {:#0x?}", ptrs.len(), ptrs);
-
-                // TODO: Is there a better way?
-                for symbol in elf.symbols() {
-                    if ptrs.contains(&(symbol.address() as u32)) {
-                        let addr = symbol.address() as u32;
-                        let name = String::from(symbol.name().unwrap());
-                        // Filter out private symbols, otherwise we get some false-positives
-                        if name.starts_with("__") {
-                            continue;
-                        }
-                        export_map.insert(String::from(symbol.name().unwrap()), addr);
-                        info!("Found match for addr {:?} -> {:?}", &addr, &name);
-                    }
-                }
-            }
-        }
+        let export_map = get_exports_from(&elf)?;
 
         // reset ALL cores other than the main one.
         // This is needed for rp2040 core1.
@@ -612,6 +586,51 @@ fn get_rtt_main_from(elf: &ElfFile) -> anyhow::Result<(Option<u32>, u32)> {
     }
 
     Ok((rtt, main.ok_or_else(|| anyhow!("`main` symbol not found"))?))
+}
+
+/// Build a map of exported variable names to their addresses, using the
+/// addresses listed in the `.teleprobe.export` section.
+///
+/// Each address in the section is matched against the ELF symbol table to
+/// recover the variable's name.
+fn get_exports_from(elf: &ElfFile) -> anyhow::Result<BTreeMap<String, u32>> {
+    let mut exports = BTreeMap::new();
+
+    let Some(section) = elf.section_by_name(".teleprobe.export") else {
+        return Ok(exports);
+    };
+
+    let addrs = section
+        .data()?
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect::<Vec<_>>();
+
+    if addrs.is_empty() {
+        return Ok(exports);
+    }
+
+    info!("Found {} exported variables: {:#0x?}", addrs.len(), addrs);
+
+    let wanted = addrs.into_iter().collect::<HashSet<_>>();
+
+    for symbol in elf.symbols() {
+        let addr = symbol.address() as u32;
+        if !wanted.contains(&addr) {
+            continue;
+        }
+
+        let name = symbol.name().unwrap();
+        // Filter out private symbols, otherwise we get some false-positives.
+        if name.starts_with("__") {
+            continue;
+        }
+
+        exports.insert(name.to_string(), addr);
+        info!("Found match for addr {addr:?} -> {name:?}");
+    }
+
+    Ok(exports)
 }
 
 /// The contents of the vector table
