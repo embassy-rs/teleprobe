@@ -370,8 +370,10 @@ impl Runner {
             let ptr = core.read_word_32(*addr as u64).unwrap();
             let _ = core.read(ptr as u64, &mut buf).unwrap();
             */
-            // TODO: Error handling?
-            let _ = core.read(*addr as u64, &mut buf).unwrap();
+            if let Err(e) = core.read(*addr as u64, &mut buf) {
+                warn!("Failed to read {symbol}: {e:#}");
+                continue;
+            }
             match String::from_utf8(buf) {
                 Ok(s) => {
                     info!("Found: {} -> {}", symbol, s);
