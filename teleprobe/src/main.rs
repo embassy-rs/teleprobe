@@ -6,12 +6,13 @@ pub mod logutil;
 pub mod probe;
 pub mod rtt;
 pub mod run;
+pub mod scheduler;
 pub mod server;
 pub mod util;
 
 include!(concat!(env!("OUT_DIR"), "/meta.rs"));
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -86,7 +87,7 @@ async fn async_main() -> anyhow::Result<()> {
                 let mut sess = crate::probe::connect(&probe)?;
 
                 let opts = Options {
-                    deadline: timeout.map(|t| Instant::now() + Duration::from_secs(t)),
+                    timeout: timeout.map(Duration::from_secs),
                     skip_reset: no_reset,
                     ..Default::default()
                 };

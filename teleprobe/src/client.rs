@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::ops::Add;
 use std::path::PathBuf;
@@ -105,12 +106,14 @@ impl Cache {
 struct ElfMetadata {
     target: Option<String>,
     timeout: Option<u64>,
+    group: Option<String>,
 }
 
 impl ElfMetadata {
     fn from_elf(elf: &[u8]) -> anyhow::Result<(Self, Hasher)> {
         let mut target = None;
         let mut timeout = None;
+        let mut group = None;
 
         let obj_file = object::File::parse(elf)?;
 
@@ -130,6 +133,16 @@ impl ElfMetadata {
                 timeout = Some(u32::from_le_bytes(data.try_into().unwrap()) as u64)
             } else {
                 warn!(".teleprobe.timeout contents are not a valid u32.")
+            }
+        }
+
+        if let Some(section) = obj_file.section_by_name(".teleprobe.group") {
+            let data = section.data()?;
+            if !data.is_empty() {
+                match String::from_utf8(data.to_vec()) {
+                    Ok(s) => group = Some(s),
+                    Err(_) => warn!(".teleprobe.group contents are not a valid utf8 string."),
+                }
             }
         }
 
@@ -157,16 +170,152 @@ impl ElfMetadata {
                 .update(&section_address.to_le_bytes());
         }
 
-        Ok((Self { target, timeout }, hasher))
+        Ok((Self { target, timeout, group }, hasher))
     }
 }
 
-struct Job {
+struct Member {
     path: PathBuf,
     target: String,
     elf: Vec<u8>,
     hash: String,
+}
+
+/// One run request: a single ELF, or all the ELFs of a group.
+struct Job {
+    group: Option<String>,
+    members: Vec<Member>,
+    /// Cache key. For a single ELF it's the ELF's hash, for a group it covers all members.
+    hash: String,
     timeout: Option<u64>,
+}
+
+impl Job {
+    fn log_name(&self, m: &Member) -> String {
+        match &self.group {
+            Some(group) => format!("{} {} (group {})", m.target, m.path.display(), group),
+            None => format!("{} {}", m.target, m.path.display()),
+        }
+    }
+
+    /// Names the job in retry warnings: the group, or the single ELF.
+    fn label(&self) -> String {
+        match (&self.group, &self.members[..]) {
+            (_, [m]) => self.log_name(m),
+            (Some(group), _) => format!("group {}", group),
+            (None, _) => unreachable!("ungrouped job must have one member"),
+        }
+    }
+
+    /// Sorted, so jobs on the same targets get the same key.
+    fn targets(&self) -> Vec<String> {
+        let targets: BTreeSet<_> = self.members.iter().map(|m| m.target.clone()).collect();
+        targets.into_iter().collect()
+    }
+}
+
+/// Turns ELFs into jobs. ELFs with the same group become one job, the others get one job each.
+fn plan_jobs(
+    files: Vec<(PathBuf, Vec<u8>)>,
+    target_override: Option<&str>,
+    timeout_override: Option<u64>,
+) -> anyhow::Result<Vec<Job>> {
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut groups: HashMap<String, usize> = HashMap::new();
+
+    for (path, elf) in files {
+        let (meta, mut hasher) = ElfMetadata::from_elf(&elf).with_context(|| format!("{}", path.display()))?;
+
+        let target = target_override.map(str::to_string).or(meta.target).with_context(|| {
+            format!(
+                "{}: You have to either set --target, or embed it in the ELF using the `teleprobe-meta` crate.",
+                path.display()
+            )
+        })?;
+
+        hasher
+            .update(target.as_bytes())
+            .update(&meta.timeout.unwrap_or_default().to_le_bytes());
+        let hash = hasher.finalize().to_string();
+
+        let member = Member {
+            path,
+            target,
+            elf,
+            hash,
+        };
+        let new_job = |group| Job {
+            group,
+            members: Vec::new(),
+            hash: String::new(),
+            timeout: None,
+        };
+        let job = match meta.group {
+            None => {
+                jobs.push(new_job(None));
+                jobs.last_mut().unwrap()
+            }
+            Some(group) => match groups.entry(group) {
+                Entry::Occupied(e) => &mut jobs[*e.get()],
+                Entry::Vacant(e) => {
+                    jobs.push(new_job(Some(e.key().clone())));
+                    e.insert(jobs.len() - 1);
+                    jobs.last_mut().unwrap()
+                }
+            },
+        };
+        // The group gets the longest timeout of its members.
+        job.timeout = job.timeout.max(meta.timeout);
+        job.members.push(member);
+    }
+
+    for job in &mut jobs {
+        if let Some(group) = &job.group {
+            let mut seen: HashMap<&str, &PathBuf> = HashMap::new();
+            for m in &job.members {
+                if let Some(other) = seen.insert(&m.target, &m.path) {
+                    bail!(
+                        "Group {} has more than one ELF for target {}: {} and {}{}",
+                        group,
+                        m.target,
+                        other.display(),
+                        m.path.display(),
+                        if target_override.is_some() {
+                            ". Note that --target sets the target of every ELF."
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            if job.members.len() == 1 {
+                warn!(
+                    "Group {} has only one ELF: {}. Is the rest of the group missing?",
+                    group,
+                    job.members[0].path.display()
+                );
+            }
+        }
+
+        job.hash = match (&job.group, &job.members[..]) {
+            (None, [m]) => m.hash.clone(),
+            _ => {
+                let mut hashes: Vec<&str> = job.members.iter().map(|m| m.hash.as_str()).collect();
+                hashes.sort();
+                let mut hasher = Hasher::new();
+                for h in hashes {
+                    hasher.update(h.as_bytes());
+                }
+                hasher.finalize().to_string()
+            }
+        };
+
+        if timeout_override.is_some() {
+            job.timeout = timeout_override;
+        }
+    }
+
+    Ok(jobs)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -272,16 +421,39 @@ fn job_jitter(hash: &str, attempt: u32, span: Duration) -> Duration {
 }
 
 async fn send_job(client: &Client, creds: &Credentials, job: &Job) -> Result<(StatusCode, String), reqwest::Error> {
-    let res = client
-        .post(format!("{}/targets/{}/run", creds.host, job.target))
-        .query(&RunArgs { timeout: job.timeout })
-        .body(job.elf.clone())
-        .bearer_auth(&creds.token)
-        .send()
-        .await?;
+    let res = match &job.members[..] {
+        // Send single-ELF jobs to the legacy endpoint so this client still works with older servers.
+        [m] => {
+            client
+                .post(format!("{}/targets/{}/run", creds.host, m.target))
+                .query(&RunArgs { timeout: job.timeout })
+                .body(m.elf.clone())
+                .bearer_auth(&creds.token)
+                .send()
+                .await?
+        }
+        members => {
+            let req = api::RunRequest {
+                members: members
+                    .iter()
+                    .map(|m| api::RunMember {
+                        target: m.target.clone(),
+                        elf: m.elf.clone(),
+                    })
+                    .collect(),
+            };
+            client
+                .post(format!("{}/targets/run", creds.host))
+                .query(&RunArgs { timeout: job.timeout })
+                .json(&req)
+                .bearer_auth(&creds.token)
+                .send()
+                .await?
+        }
+    };
     let status = res.status();
-    let logs = res.text().await?;
-    Ok((status, logs))
+    let body = res.text().await?;
+    Ok((status, body))
 }
 
 async fn run_job_inner(
@@ -291,6 +463,7 @@ async fn run_job_inner(
     show_output: bool,
     cooldown: &Cooldown,
 ) -> Result<(), ()> {
+    let label = job.label();
     let mut attempt = 1;
     let res = loop {
         // While the server (or the network) is failing, hold off — and spread jobs out
@@ -300,13 +473,12 @@ async fn run_job_inner(
             .await;
 
         match send_job(client, creds, job).await {
-            Ok((status, logs)) if status.is_success() => break Ok((status, logs)),
-            Ok((status, _logs)) if is_communication_error(status) && attempt < COMMUNICATION_ATTEMPTS => {
+            Ok((status, body)) if status.is_success() => break Ok((status, body)),
+            Ok((status, _body)) if is_communication_error(status) && attempt < COMMUNICATION_ATTEMPTS => {
                 let delay = retry_delay(attempt);
                 warn!(
-                    "=== {} {}: HTTP {}, retrying in {}s (attempt {}/{}): {}",
-                    job.target,
-                    job.path.display(),
+                    "=== {}: HTTP {}, retrying in {}s (attempt {}/{}): {}",
+                    label,
                     status.as_u16(),
                     delay.as_secs(),
                     attempt + 1,
@@ -320,9 +492,8 @@ async fn run_job_inner(
             Err(e) if attempt < COMMUNICATION_ATTEMPTS => {
                 let delay = retry_delay(attempt);
                 warn!(
-                    "=== {} {}: HTTP request failed, retrying in {}s (attempt {}/{}): {:#}",
-                    job.target,
-                    job.path.display(),
+                    "=== {}: HTTP request failed, retrying in {}s (attempt {}/{}): {:#}",
+                    label,
                     delay.as_secs(),
                     attempt + 1,
                     COMMUNICATION_ATTEMPTS,
@@ -335,30 +506,91 @@ async fn run_job_inner(
         }
     };
 
-    let (result, logs) = match res {
-        Ok((status, logs)) if status.is_success() => (Ok(()), logs),
-        Ok((status, logs)) => (
-            Err(anyhow::anyhow!(
-                "HTTP request failed with status code: {}: {}",
-                status.as_u16(),
-                status.canonical_reason().unwrap_or("unknown")
+    if let [m] = &job.members[..] {
+        let (result, logs) = match res {
+            Ok((status, logs)) if status.is_success() => (Ok(()), logs),
+            Ok((status, logs)) => (
+                Err(anyhow::anyhow!(
+                    "HTTP request failed with status code: {}: {}",
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("unknown")
+                )),
+                logs,
+            ),
+            Err(e) => (Err(e), String::new()),
+        };
+
+        return match result {
+            Ok(()) => {
+                info!("=== {}: OK", job.log_name(m));
+                if show_output {
+                    info!("{}", logs);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                error!("=== {}: FAILED: {:#}", job.log_name(m), e);
+                error!("{}", logs);
+                Err(())
+            }
+        };
+    }
+
+    let parsed = match res {
+        Ok((status, body)) => match serde_json::from_str::<api::RunResponse>(&body) {
+            Ok(run_res) if run_res.members.len() != job.members.len() => Err((
+                anyhow::anyhow!(
+                    "server returned {} results for {} members",
+                    run_res.members.len(),
+                    job.members.len()
+                ),
+                body,
             )),
-            logs,
-        ),
-        Err(e) => (Err(e), String::new()),
+            Ok(run_res) if run_res.ok != status.is_success() => Err((
+                anyhow::anyhow!(
+                    "server returned status {} for {} run",
+                    status.as_u16(),
+                    if run_res.ok { "a passing" } else { "a failing" }
+                ),
+                body,
+            )),
+            Ok(run_res) => Ok(run_res),
+            Err(_) => Err((
+                anyhow::anyhow!(
+                    "HTTP request failed with status code: {}: {}",
+                    status.as_u16(),
+                    status.canonical_reason().unwrap_or("unknown")
+                ),
+                body,
+            )),
+        },
+        Err(e) => Err((e, String::new())),
     };
 
-    match result {
-        Ok(()) => {
-            info!("=== {} {}: OK", job.target, job.path.display());
-            if show_output {
-                info!("{}", logs);
+    match parsed {
+        Ok(run_res) => {
+            // The server answers in request order.
+            for (m, r) in job.members.iter().zip(&run_res.members) {
+                if r.ok {
+                    info!("=== {}: OK", job.log_name(m));
+                    if show_output {
+                        info!("{}", r.logs);
+                    }
+                } else {
+                    let reason = r.reason.as_deref().unwrap_or("unknown");
+                    error!("=== {}: FAILED: {}", job.log_name(m), reason);
+                    error!("{}", r.logs);
+                }
             }
-            Ok(())
+            if run_res.ok { Ok(()) } else { Err(()) }
         }
-        Err(e) => {
-            error!("=== {} {}: FAILED: {:#}", job.target, job.path.display(), e);
-            error!("{}", logs);
+        Err((e, body)) => {
+            for m in &job.members {
+                error!("=== {}: FAILED: {:#}", job.log_name(m), e);
+            }
+            if !body.is_empty() {
+                error!("{}", body);
+            }
             Err(())
         }
     }
@@ -399,57 +631,42 @@ async fn run(creds: &Credentials, cmd: RunCommand) -> anyhow::Result<()> {
         cmd.files.iter().map(|f| f.into()).collect()
     };
 
+    let files = files
+        .into_iter()
+        .map(|path| {
+            let elf = std::fs::read(&path).with_context(|| format!("{}", path.display()))?;
+            Ok((path, elf))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let jobs = plan_jobs(files, cmd.target.as_deref(), cmd.timeout)?;
+
     let cache = load_cache(cmd.cache.clone());
-    let job_count = files.len();
-    let mut jobs_by_target: HashMap<String, Vec<Job>> = HashMap::new();
+    let job_count = jobs.len();
+    // Keyed by the job's targets, so at most 2 requests are in flight per set of targets.
+    let mut jobs_by_targets: HashMap<Vec<String>, Vec<Job>> = HashMap::new();
     let mut skipped_jobs: Vec<Job> = Vec::new();
 
-    for path in files {
-        let elf: Vec<u8> = std::fs::read(&path)?;
-        let (meta, mut hasher) = ElfMetadata::from_elf(&elf)?;
-
-        let target = cmd
-            .target
-            .clone()
-            .or(meta.target)
-            .context("You have to either set --target, or embed it in the ELF using the `teleprobe-meta` crate.")?;
-
-        hasher
-            .update(target.as_bytes())
-            .update(&meta.timeout.unwrap_or_default().to_le_bytes());
-
-        let hash = hasher.finalize().to_string();
-        // Override timeout if requested
-        let timeout = match cmd.timeout {
-            Some(_) => cmd.timeout,
-            None => meta.timeout,
-        };
-
-        let jobs = if cache.contains(&hash) {
-            &mut skipped_jobs
+    for job in jobs {
+        if cache.contains(&job.hash) {
+            skipped_jobs.push(job);
         } else {
-            jobs_by_target.entry(target.clone()).or_default()
-        };
-
-        jobs.push(Job {
-            path,
-            target,
-            elf,
-            hash,
-            timeout,
-        });
+            jobs_by_targets.entry(job.targets()).or_default().push(job);
+        }
     }
 
-    info!("Running {} jobs across {} targets...", job_count, jobs_by_target.len());
+    let target_count = jobs_by_targets.keys().flatten().collect::<HashSet<_>>().len();
+    info!("Running {} jobs across {} targets...", job_count, target_count);
 
     for job in &skipped_jobs {
-        info!("=== {} {}: OK (cached)", job.target, job.path.display());
+        for m in &job.members {
+            info!("=== {}: OK (cached)", job.log_name(m));
+        }
     }
 
     let client = reqwest::Client::new();
     let cooldown = Cooldown::default();
 
-    let results: Vec<_> = stream::iter(jobs_by_target)
+    let results: Vec<_> = stream::iter(jobs_by_targets)
         .flat_map_unordered(None, |(_, jobs)| {
             let client = &client;
             let cooldown = &cooldown;
@@ -599,5 +816,159 @@ mod tests {
         // ...but a longer one pushes it forward.
         cooldown.push(Duration::from_secs(60));
         assert!(*cooldown.next.lock() > first);
+    }
+
+    fn elf(code: &[u8], target: Option<&str>, timeout: Option<u32>, group: Option<&str>) -> Vec<u8> {
+        let mut obj = object::write::Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::Arm,
+            object::Endianness::Little,
+        );
+        let text = obj.add_section(Vec::new(), b".text".to_vec(), object::SectionKind::Text);
+        obj.set_section_data(text, code.to_vec(), 4);
+        if let Some(target) = target {
+            let s = obj.add_section(Vec::new(), b".teleprobe.target".to_vec(), object::SectionKind::Note);
+            obj.set_section_data(s, target.as_bytes().to_vec(), 1);
+        }
+        if let Some(timeout) = timeout {
+            let s = obj.add_section(Vec::new(), b".teleprobe.timeout".to_vec(), object::SectionKind::Note);
+            obj.set_section_data(s, timeout.to_le_bytes().to_vec(), 4);
+        }
+        if let Some(group) = group {
+            let s = obj.add_section(Vec::new(), b".teleprobe.group".to_vec(), object::SectionKind::Note);
+            obj.set_section_data(s, group.as_bytes().to_vec(), 1);
+        }
+        obj.write().unwrap()
+    }
+
+    fn file(name: &str, elf: Vec<u8>) -> (PathBuf, Vec<u8>) {
+        (PathBuf::from(name), elf)
+    }
+
+    fn paths(job: &Job) -> Vec<String> {
+        job.members.iter().map(|m| m.path.display().to_string()).collect()
+    }
+
+    #[test]
+    fn metadata_is_read() {
+        let (meta, _) = ElfMetadata::from_elf(&elf(b"code", Some("a"), Some(30), Some("pair"))).unwrap();
+        assert_eq!(meta.target.as_deref(), Some("a"));
+        assert_eq!(meta.timeout, Some(30));
+        assert_eq!(meta.group.as_deref(), Some("pair"));
+
+        let (meta, _) = ElfMetadata::from_elf(&elf(b"code", None, None, None)).unwrap();
+        assert_eq!((meta.target, meta.timeout, meta.group), (None, None, None));
+    }
+
+    /// ELFs without a group run alone, and keep the cache key they had before groups existed.
+    #[test]
+    fn ungrouped_elfs_run_alone() {
+        let one = elf(b"one", Some("a"), Some(30), None);
+        let jobs = plan_jobs(
+            vec![
+                file("one", one.clone()),
+                file("two", elf(b"two", Some("a"), None, None)),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(jobs.iter().map(paths).collect::<Vec<_>>(), [["one"], ["two"]]);
+        assert_eq!(jobs[0].timeout, Some(30));
+        assert_eq!(jobs[1].timeout, None);
+
+        let (_, mut hasher) = ElfMetadata::from_elf(&one).unwrap();
+        hasher.update(b"a").update(&30u64.to_le_bytes());
+        assert_eq!(jobs[0].hash, hasher.finalize().to_string());
+    }
+
+    #[test]
+    fn group_members_run_together() {
+        let jobs = plan_jobs(
+            vec![
+                file("host", elf(b"host", Some("a"), Some(60), Some("pair"))),
+                file("alone", elf(b"alone", Some("a"), None, None)),
+                file("device", elf(b"device", Some("b"), Some(10), Some("pair"))),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].group.as_deref(), Some("pair"));
+        assert_eq!(paths(&jobs[0]), ["host", "device"]);
+        assert_eq!(jobs[0].targets(), ["a", "b"]);
+        // The group gets its members' longest timeout.
+        assert_eq!(jobs[0].timeout, Some(60));
+        assert_eq!(paths(&jobs[1]), ["alone"]);
+    }
+
+    #[test]
+    fn group_hash() {
+        let host = || file("host", elf(b"host", Some("a"), None, Some("pair")));
+        let device = |code: &[u8]| file("device", elf(code, Some("b"), None, Some("pair")));
+        let hash = |files| plan_jobs(files, None, None).unwrap().remove(0).hash;
+
+        let h = hash(vec![host(), device(b"device")]);
+        assert_eq!(h, hash(vec![device(b"device"), host()]), "depends on file order");
+        assert_ne!(h, hash(vec![host(), device(b"changed")]), "ignores a member's change");
+        assert_ne!(h, hash(vec![host()]), "ignores a missing member");
+    }
+
+    #[test]
+    fn group_rejects_duplicate_targets() {
+        let files = || {
+            vec![
+                file("host", elf(b"host", Some("a"), None, Some("pair"))),
+                file("device", elf(b"device", Some("a"), None, Some("pair"))),
+            ]
+        };
+        let err = plan_jobs(files(), None, None).err().unwrap().to_string();
+        assert_eq!(err, "Group pair has more than one ELF for target a: host and device");
+
+        let err = plan_jobs(files(), Some("a"), None).err().unwrap().to_string();
+        assert!(
+            err.ends_with("Note that --target sets the target of every ELF."),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn group_of_one_is_allowed() {
+        let jobs = plan_jobs(
+            vec![file("host", elf(b"host", Some("a"), None, Some("pair")))],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(paths(&jobs[0]), ["host"]);
+    }
+
+    #[test]
+    fn overrides() {
+        let jobs = plan_jobs(
+            vec![
+                file("host", elf(b"host", Some("a"), Some(10), Some("pair"))),
+                file("device", elf(b"device", Some("b"), Some(60), Some("pair"))),
+            ],
+            None,
+            Some(5),
+        )
+        .unwrap();
+        assert_eq!(jobs[0].timeout, Some(5));
+
+        let jobs = plan_jobs(vec![file("one", elf(b"one", None, Some(10), None))], Some("x"), Some(5)).unwrap();
+        assert_eq!(jobs[0].targets(), ["x"]);
+        assert_eq!(jobs[0].timeout, Some(5));
+    }
+
+    #[test]
+    fn missing_target() {
+        let err = plan_jobs(vec![file("one", elf(b"one", None, None, None))], None, None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.starts_with("one: You have to either set --target"), "{}", err);
     }
 }
